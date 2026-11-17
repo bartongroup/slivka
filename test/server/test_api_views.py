@@ -98,6 +98,9 @@ def call_tf_choice(app_client):
 def test_TestJobTFChoice(app_client):
     server_response = call_tf_choice(app_client)
     assert (server_response.status_code>=200 and server_response.status_code<300)
+    # do it twice because of wierdness
+    server_response = call_tf_choice(app_client)
+    assert (server_response.status_code>=200 and server_response.status_code<300)
 
 
 class TestFakeServiceView:
