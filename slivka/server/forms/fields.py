@@ -5,8 +5,11 @@ import typing
 from abc import ABC
 from base64 import urlsafe_b64encode
 from collections import OrderedDict
+from frozendict import frozendict
 from functools import partial
 from typing import Union, List
+
+from types import MappingProxyType
 
 import pymongo.database
 from bson import ObjectId
@@ -489,10 +492,10 @@ class ChoiceField(BaseField):
                  **kwargs):
         super().__init__(id, **kwargs)
         self.__validators = []
-        self.choices = OrderedDict(choices)
+        self.choices = frozendict(OrderedDict(choices))
         self.__validators.append(partial(
             _choice_validator,
-            map(str,self.choices.keys())
+            tuple(map(str,self.choices.keys()))
         ))
         self._check_default()
 
