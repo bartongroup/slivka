@@ -17,7 +17,7 @@ authors:
     orcid: 'https://orcid.org/0000-0002-7865-7382'
 identifiers:
   - type: doi
-    value: 10.5281/zenodo.24371046
+    value: 10.5281/zenodo.24371045
     description: canonical DOI for slivka framework
   - type: doi
     value: 10.64898/2026.05.23.727389
