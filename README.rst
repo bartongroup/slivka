@@ -2,12 +2,16 @@
 Slivka
 ======
 
-|version| |anaconda|
+|version| |anaconda| |zenodo|
 
 .. |version| image:: https://img.shields.io/badge/version-0.8.5b9-informational
 
 .. |anaconda| image:: https://anaconda.org/slivka/slivka/badges/version.svg
    :target: https://anaconda.org/slivka/slivka
+
+.. |zenodo| image:: https://zenodo.org/badge/DOI/10.5281/zenodo.24371046.svg
+  :target: https://doi.org/10.5281/zenodo.24371046
+
 
 Slivka is a server application using Python 3.7+ intended for easy and flexible
 creation of REST API for web services.
