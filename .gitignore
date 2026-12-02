@@ -1,7 +1,12 @@
+.DS_Store
+*~
+*.swp
+*.swo
 .idea/
 .cache/
 __pycache__/
 venv/
+.venv/
 env/
 
 build/

@@ -11,9 +11,11 @@ from typing import List, Union, Dict, Collection, Sequence, Optional, Any
 
 from slivka import JobStatus
 from slivka.conf import ServiceConfig
+from slivka.db import repositories
+from slivka.utils import safe_format
 from slivka.utils.env import expandvars
 
-log = logging.getLogger('slivka.scheduler')
+log = logging.getLogger(__name__)
 
 
 RunnerID = namedtuple('RunnerID', 'service, runner')
@@ -58,6 +60,7 @@ class Runner:
 
     def __init__(self,
                  runner_id: Optional[RunnerID],
+                 files_repository: repositories.FilesRepository,
                  command: Union[str, List[str]],
                  args: List[ServiceConfig.Argument],
                  consts: Dict[str, Any],
@@ -65,6 +68,7 @@ class Runner:
                  env: Dict[str, str],
                  selector_options: Dict[str, Any] = None):
         self.id = runner_id or self._next_id()
+        self._files_repository = files_repository
         self.outputs = outputs
         self.selector_options = selector_options or {}
 
@@ -97,10 +101,6 @@ class Runner:
     def get_service_name(self): return self.id.service
     service_name = property(get_service_name)
 
-    @staticmethod
-    def _symlink_name(name, count):
-        return '%s.%04d' % (name, count)
-
     def build_args(self, values) -> List[str]:
         """ Inserts given values and returns a list of arguments.
 
@@ -112,52 +112,83 @@ class Runner:
         :type values: dict[str, Any]
         :return: list of command line arguments
         """
+        log.info(
+            "Building arguments for %s; values = %s",
+            self.service_name, values
+        )
         args = []
         for argument in self.arguments:
+            log.debug("Processing argument: %s", argument)
             value = values.get(argument.id)
+            log.debug("Retrieved for the argument: %r", value)
             if value is None:
                 value = argument.default
+                log.debug("Using the default: %r", value)
             if value is None or value is False:
+                log.debug("Missing value. Skipping.")
                 continue
 
-            if isinstance(value, list):
-                if argument.symlink:
-                    value = [self._symlink_name(argument.symlink, i)
-                             for i in range(len(value))]
-                if argument.join is not None:
-                    value = str.join(argument.join, value)
-            elif argument.symlink:
-                value = argument.symlink
+            if isinstance(value, list) and argument.join is not None:
+                value = str.join(argument.join, value)
+                log.debug("Joining the list: '%s'", value)
 
             if isinstance(value, list):
-                args.extend(
+                interpolated_args = [
                     arg.replace('$(value)', val)
                     for val in value
                     for arg in argument.arg
-                )
+                ]
             else:
-                args.extend(
+                interpolated_args = [
                     arg.replace('$(value)', value)
                     for arg in argument.arg
-                )
+                ]
+            log.debug("Interpolated args: %s", interpolated_args)
+            args.extend(interpolated_args)
         return args
 
-    def _prepare_job(self, inputs, cwd):
+    def _prepare_job(self, inputs, cwd) -> dict:
+        """ Stages input files in the working directory.
+
+        Creates the working directory and prepares input files
+        by creating links in that directory. Returns an updated
+        version of inputs dictionary with symlink names
+        substituted for original paths.
+
+        :param inputs:
+        :param cwd:
+        :return: Updated inputs dictionary
+        """
+        def stage_file(src_path, name_template, index=0):
+            if not os.path.isfile(src_path):
+                raise FileNotFoundError("file '%s' does not exist" % src_path)
+            dst_path = format_symlink_name(
+                template=name_template,
+                file=self._files_repository.from_path(src_path),
+                index=index
+            )
+            dst_path = os.path.normpath(dst_path)
+            if os.path.isabs(dst_path) or dst_path.startswith(os.path.pardir):
+                raise PermissionError(
+                    f"Creating files outside the working directory is not "
+                    f"allowed: {dst_path}"
+                )
+            _mklink(src_path, os.path.join(cwd, dst_path))
+            return dst_path
+
         os.makedirs(cwd, exist_ok=True)
+        inputs_copy = inputs.copy()
         for argument in self.arguments:
             if argument.symlink:
                 val = inputs.get(argument.id)
                 if isinstance(val, list):
+                    inputs_copy[argument.id] = new_vals = []
                     for i, src in enumerate(val):
-                        if not os.path.isfile(src):
-                            raise FileNotFoundError("file '%s' does not exist" % src)
-                        dst = self._symlink_name(argument.symlink, i)
-                        _mklink(src, os.path.join(cwd, dst))
+                        new_vals.append(stage_file(src, argument.symlink, i))
                 elif isinstance(val, str):
-                    if not os.path.isfile(val):
-                        raise FileNotFoundError("file '%s' does not exist" % val)
-                    _mklink(val, os.path.join(cwd, argument.symlink))
+                    inputs_copy[argument.id] = stage_file(val, argument.symlink)
                 # None is also an option here and should be ignored
+        return inputs_copy
 
     def start(self, inputs: dict, cwd: str) -> Job:
         """ Runs the command in the queuing system.
@@ -172,10 +203,15 @@ class Runner:
             already present
         :return: job id as returned by :py:meth:`.submit`
         """
-        self._prepare_job(inputs, cwd)
+        inputs = self._prepare_job(inputs, cwd)
         cmd = self.command + self.build_args(inputs)
-        log.info('%s starting command "%s" in %s',
-                 self.__class__.__name__, ' '.join(map(repr, cmd)), cwd)
+        cmd_string = ' '.join(shlex.quote(str(arg)) for arg in cmd)
+        with open(os.path.join(cwd, ".command"), 'w') as f:
+            f.write(cmd_string + "\n")
+        log.info(
+            '%s starting command "%s" in %s',
+            self.__class__.__name__, cmd_string, cwd
+        )
         return self.submit(Command(cmd, cwd))
 
     def batch_start(self, inputs: List[dict], cwds: List[str]) -> Sequence[Job]:
@@ -190,14 +226,18 @@ class Runner:
         """
         cmds = []
         for cwd, inp in zip(cwds, inputs):
-            self._prepare_job(inp, cwd)
+            inp = self._prepare_job(inp, cwd)
             cmd = self.command + self.build_args(inp)
             cmds.append(cmd)
         if log.isEnabledFor(logging.INFO):
             for i, cmd, cwd in zip(itertools.count(1), cmds, cwds):
-                log.info('%s starting command "%s" in %s (%d of %d)',
-                         self.__class__.__name__, ' '.join(map(repr, cmd)),
-                         cwd, i, len(cmds))
+                cmd_string = ' '.join(shlex.quote(str(arg)) for arg in cmd)
+                with open(os.path.join(cwd, ".command"), 'w') as f:
+                    f.write(cmd_string + "\n")
+                log.info(
+                    '%s starting command "%s" in %s (%d of %d)',
+                    self.__class__.__name__, cmd_string, cwd, i, len(cmds)
+                )
         return self.batch_submit(list(map(Command._make, zip(cmds, cwds))))
 
     def submit(self, command: Command) -> Job:
@@ -284,7 +324,29 @@ class Runner:
         return '%s(%s, %s)' % (self.__class__.__name__, self.service_name, self.name)
 
 
+def format_symlink_name(
+        template: str,
+        file: repositories.File,
+        index: int
+):
+    if "$" in template:
+        filename = file.title or os.path.basename(file.path)
+        stem, ext = os.path.splitext(filename)
+        name = (
+            template
+            .replace("$(filename)", filename)
+            .replace("$(filename.stem)", stem)
+            .replace("$(filename.ext)", ext)
+        )
+    else:
+        # nothing to substitute
+        name = template
+    return safe_format(name, index)
+
+
 def _mklink(src, dst):
+    if os.path.dirname(dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
     try:
         os.symlink(src, dst)
     except FileExistsError as e:

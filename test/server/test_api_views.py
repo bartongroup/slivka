@@ -1,25 +1,34 @@
+import base64
+import contextlib
+import filecmp
 import io
 import os.path
 import pathlib
 import shutil
-from datetime import datetime
-from test.tools import in_any_order
+from base64 import urlsafe_b64decode
+from datetime import datetime, timezone
+from io import BytesIO
 
+import mongomock
 import pytest
 import yaml
 from bson import ObjectId
+from werkzeug.datastructures import FileStorage
 
-import slivka.compat.resources
 import slivka.server
 from slivka import JobStatus
+from slivka.compat import resources
 from slivka.conf import SlivkaSettings
 from slivka.conf.loaders import load_settings_0_3
 from slivka.db.documents import JobRequest, UploadedFile
-from slivka.db.helpers import delete_one, insert_one
+from slivka.db.helpers import delete_one, insert_one, insert_many, delete_many, pull_one
 from slivka.db.repositories import (
     ServiceStatusInfo,
     ServiceStatusMongoDBRepository,
 )
+from test.tools import in_any_order
+
+resources_path = pathlib.Path(__file__).parent / "resources"
 
 
 @pytest.fixture(scope="module")
@@ -75,7 +84,23 @@ def test_services_list_view(app_client):
     assert rep.status_code == 200
     rep = rep.get_json()
     assert "services" in rep
-    assert len(rep["services"]) == 1
+    assert len(rep["services"]) == 2
+
+def call_tf_choice(app_client):
+    return app_client.post(
+        "/api/services/fake_tf/jobs",
+        content_type="multipart/form-data",
+        data={
+            "choice-param":"False",
+        },
+    )
+
+def test_TestJobTFChoice(app_client):
+    server_response = call_tf_choice(app_client)
+    assert (server_response.status_code>=200 and server_response.status_code<300)
+    # do it again because of wierdness where validator loses list of choices
+    server_response = call_tf_choice(app_client)
+    assert (server_response.status_code>=200 and server_response.status_code<300)
 
 
 class TestFakeServiceView:
@@ -191,7 +216,7 @@ def test_service_view_state_info(app_client, service_state):
     assert service_info["status"] == {
         "status": state.name,
         "errorMessage": message,
-        "timestamp": "2023-08-16T12:00:00",
+        "timestamp": datetime(2023, 8, 16, 12, 0).astimezone().isoformat(),
     }
 
 
@@ -305,6 +330,121 @@ class TestJobInvalidView:
         assert JobRequest.find_one(database) is None
 
 
+def test_job_unexpected_input(app_client):
+    response = app_client.post(
+        "/api/services/fake/jobs",
+        content_type="multipart/form-data",
+        data={
+            "text-param": "hello",
+            "i-do-not-exist": "val"
+        }
+    )
+    assert response.status_code == 422
+    json_content = response.get_json()
+    errors = json_content["errors"]
+    assert len(errors) == 1
+    assert errors[0] == {
+        "parameter": "i-do-not-exist",
+        "errorCode": "unexpected",
+        "message": "Unexpected input name: 'i-do-not-exist'"
+    }
+
+
+# >>> Jobs listing tests >>>
+
+@pytest.fixture()
+def job_requests(request, database):
+    data = yaml.safe_load(request.param)
+    for req in data:
+        oid = urlsafe_b64decode(req['_id'].encode())
+        req['_id'] = ObjectId(oid)
+    requests = [JobRequest(**it) for it in data]
+    insert_many(database, requests)
+    return requests
+
+
+@pytest.mark.parametrize(
+    "job_requests, query, expected_response",
+    [
+        (
+            resources.open_text(__package__, 'resources/requests_set_1.yaml'),
+            {"service": "test0"},
+            {
+                "totalCount": 4,
+                "jobs": [
+                    {
+                        "@url": "/api/jobs/Z5oiTQoaTox_k8PF",
+                        "id": "Z5oiTQoaTox_k8PF",
+                        "service": "test0",
+                        "parameters": {},
+                        "submissionTime": datetime(2025, 1, 20, 20, 10, tzinfo=timezone.utc).astimezone().isoformat(),
+                        "completionTime": None,
+                        "finished": True,
+                        "status": "FAILED"
+                    },
+                    {
+                        "@url": "/api/jobs/Z5oiTQoaTox_k8PD",
+                        "id": "Z5oiTQoaTox_k8PD",
+                        "service": "test0",
+                        "parameters": {},
+                        "submissionTime": datetime(2025, 1, 20, 20, 0, tzinfo=timezone.utc).astimezone().isoformat(),
+                        "completionTime": None,
+                        "finished": True,
+                        "status": "COMPLETED"
+                    },
+                    {
+                        "@url": "/api/jobs/Z5oiTQoaTox_k8PC",
+                        "id": "Z5oiTQoaTox_k8PC",
+                        "service": "test0",
+                        "parameters": {},
+                        "submissionTime": datetime(2025, 1, 20, 19, 30, tzinfo=timezone.utc).astimezone().isoformat(),
+                        "completionTime": None,
+                        "finished": True,
+                        "status": "COMPLETED"
+                    },
+                    {
+                        "@url": "/api/jobs/Z5oiTQoaTox_k8PB",
+                        "id": "Z5oiTQoaTox_k8PB",
+                        "service": "test0",
+                        "parameters": {},
+                        "submissionTime": datetime(2025, 1, 20, 19, 0, tzinfo=timezone.utc).astimezone().isoformat(),
+                        "completionTime": None,
+                        "finished": True,
+                        "status": "COMPLETED"
+                    },
+                ]
+            }
+        ),
+        (
+            resources.open_text(__package__, 'resources/requests_set_1.yaml'),
+            {"service": "test1", "status": "FAILED"},
+            {
+                "totalCount": 1,
+                "jobs": [
+                    {
+                        "@url": "/api/jobs/Z5oiTQoaTox_k8PE",
+                        "id": "Z5oiTQoaTox_k8PE",
+                        "service": "test1",
+                        "parameters": {},
+                        "submissionTime": datetime(2025, 1, 20, 20, 10, tzinfo=timezone.utc).astimezone().isoformat(),
+                        "completionTime": None,
+                        "finished": True,
+                        "status": "FAILED"
+                    }
+                ]
+            }
+        )
+    ],
+    indirect=["job_requests"]
+)
+def test_list_jobs_with_filters(mongo_client, app_client, job_requests, query, expected_response):
+    if isinstance(mongo_client, mongomock.MongoClient):
+        pytest.skip("Unable to test with mongomock database")
+    rep = app_client.get("/api/jobs/", query_string=query)
+    assert rep.status_code == 200
+    assert rep.json == expected_response
+
+
 @pytest.fixture(
     scope="class", params=["/api/jobs/%s", "/api/services/fake/jobs/%s"]
 )
@@ -364,7 +504,10 @@ class TestJobViewForExistingJob:
         }
 
     def test_job_submission_time(self, job_info):
-        assert job_info["submissionTime"] == "2023-06-18T00:00:00"
+        expected = datetime(2023, 6, 18, tzinfo=timezone.utc) \
+            .astimezone() \
+            .isoformat()
+        assert job_info["submissionTime"] == expected
 
     def test_job_completion_time_is_none(self, job_info):
         assert job_info.get("completionTime") is None
@@ -657,3 +800,148 @@ def test_job_view_parameters_output_used_as_input(
         response.json["parameters"]["file-param"]
         == f"{completed_job_request.b64id}/stdout"
     )
+
+
+class TestSuccessfulFileUpload:
+    @pytest.fixture(scope="class")
+    def response(self, app_client):
+        return app_client.post(
+            "/api/files",
+            data={"file": (
+                resources.open_binary(__package__, "resources/example.txt"),
+                "example file",
+                "application/x-lipsum"
+            )}
+        )
+
+    def test_status_201(self, response):
+        assert response.status_code == 201
+
+    def test_file_has_title(self, response):
+        assert response.json["label"] == "example file"
+
+    def test_file_has_media_type(self, response):
+        assert response.json["mediaType"] == "application/x-lipsum"
+
+    def test_file_exists_in_uploads(self, response, uploads_directory):
+        uploaded_file_path = os.path.join(uploads_directory, response.json['path'])
+        assert os.path.exists(uploaded_file_path)
+        assert filecmp.cmp(resources_path / "example.txt", uploaded_file_path)
+
+
+def test_file_upload_missing_file_parameter(app_client):
+    response = app_client.post(
+        "/api/files",
+        data={"input": resources.open_binary(__package__, "resources/example.txt")}
+    )
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("file_storage_kwargs", "expected_title", "expected_media_type"),
+    [
+        pytest.param(
+            dict(stream=BytesIO(b"Lorem Ipsum"), filename="Title", content_type="application/x-lorem"),
+            "Title",
+            "application/x-lorem"
+        ),
+        pytest.param(
+            dict(stream=BytesIO(b"Lorem Ipsum"), filename="Other Title", content_type="text/plain; charset=UTF-8"),
+            "Other Title",
+            "text/plain"
+        ),
+        pytest.param(
+            dict(stream=BytesIO(b"Lorem Ipsum"), filename="input.in", content_type=None),
+            "input.in",
+            "text/plain"  # FileStorage automatically sets text/plain
+        )
+    ]
+)
+def test_metadata_of_file_uploaded_as_job_input(app_client, file_storage_kwargs, expected_title, expected_media_type):
+    response = app_client.post(
+        "/api/services/fake/jobs",
+        data={
+            "text-param": "some text",
+            "file-param": FileStorage(**file_storage_kwargs)
+        }
+    )
+    input_file_id =  response.json["parameters"]["file-param"]
+    file_response = app_client.get(f"/api/files/{input_file_id}").json
+    assert file_response['label'] == expected_title
+    assert file_response['mediaType'] == expected_media_type
+
+
+def test_file_parameter_uploaded_without_filename(app_client):
+    response = app_client.post(
+        "/api/services/fake/jobs",
+        data={
+            "text-param": "some text",
+            "file-param": FileStorage(BytesIO(b"lipsum"), filename=None)
+        }
+    )
+    assert response.status_code == 422
+    assert response.get_json() == {
+        'errors': [
+            {'errorCode': 'file_id', 'message': "Invalid file id: 'lipsum'", "parameter": 'file-param'}
+        ]
+    }
+
+
+@pytest.fixture(scope="class")
+def add_uploaded_file(uploads_directory, database):
+    added_paths = []
+    added_files = []
+    def add_file(file, title=None, media_type=None):
+        nonlocal added_paths, added_files
+        oid = ObjectId()
+        filename = base64.urlsafe_b64encode(oid.binary).decode()
+        path = os.path.join(uploads_directory, filename)
+        with open(path, "w") as fdst:
+            shutil.copyfileobj(file, fdst)
+        added_paths.append(path)
+        uploaded_file = UploadedFile(_id=oid, title=title, media_type=media_type, path=path)
+        insert_one(database, uploaded_file)
+        added_files.append(uploaded_file)
+        return uploaded_file
+    yield add_file
+    for path in added_paths:
+        with contextlib.suppress(IOError):
+            os.remove(path)
+    delete_many(database, added_files)
+
+
+@pytest.mark.parametrize(
+    "new_data, expected_data",
+    [
+        (
+            {},
+            {"label": "initial title", "mediaType": "text/initial-type"}
+        ),
+        (
+            {"label": "new title"},
+            {"label": "new title", "mediaType": "text/initial-type"}
+        ),
+        (
+            {"mediaType": "text/lorem"},
+            {"label": "initial title", "mediaType": "text/lorem"}
+        ),
+        (
+            {"label": "another title", "mediaType": "text/lipsum"},
+            {"label": "another title", "mediaType": "text/lipsum"}
+        )
+    ]
+)
+def test_update_file_metadata(app_client, database, add_uploaded_file, new_data, expected_data):
+    uploaded_file = add_uploaded_file(
+        resources.open_text(__package__, "resources/example.txt"),
+        title="initial title",
+        media_type="text/initial-type"
+    )
+    reply = app_client.put(f"/api/files/{uploaded_file.b64id}", data=new_data)
+    pull_one(database, uploaded_file)
+    assert reply.status_code == 200
+    assert reply.json["label"] == expected_data["label"]
+    assert reply.json["mediaType"] == expected_data["mediaType"]
+
+    assert uploaded_file.title == expected_data["label"]
+    assert uploaded_file.media_type == expected_data["mediaType"]

@@ -3,6 +3,7 @@ import os
 import signal
 import sys
 import traceback
+import warnings
 from contextlib import closing
 from importlib import import_module
 from logging.handlers import RotatingFileHandler
@@ -15,6 +16,7 @@ import slivka.migrations.cli
 from slivka.__about__ import __version__
 from slivka.compat.contextlib import nullcontext
 from slivka.consts import ServiceStatus
+from slivka.scheduler.factory import runners_from_config
 from slivka.utils.daemon import DummyDaemonContext
 
 
@@ -26,19 +28,21 @@ def main():
 
 @main.command('init')
 @click.argument("path", type=click.Path(writable=True))
-def init(path):
+@click.option("--example/--no-example", default=True)
+@click.option("--force", is_flag=True)
+def init(path, example, force):
     """Initialize a new project in the directory specified."""
     path = os.path.abspath(os.path.join(os.curdir, path))
-    if os.path.isdir(path):
+    if not force and os.path.isdir(path):
         click.confirm(
             "Directory %s already exists. "
             "Do you want to overwrite its content?" % path,
             abort=True
         )
-    init_project(path)
+    init_project(path, example)
 
 
-def init_project(base_dir):
+def init_project(base_dir, with_example):
     import shutil
     import stat
     from slivka.compat import resources
@@ -60,11 +64,12 @@ def init_project(base_dir):
     copy_project_file("settings.yaml")
     copy_project_file("wsgi.py")
     copy_project_file("routes.py")
-    copy_project_file("services/example.service.yaml")
-    copy_project_file("scripts/selectors.py")
-    copy_project_file("scripts/example.py")
-    os.chmod(os.path.join(base_dir, 'scripts', 'example.py'), stat.S_IRWXU)
-    copy_project_file("testdata/example-input.txt")
+    if with_example:
+        copy_project_file("services/example.service.yaml")
+        copy_project_file("scripts/selectors.py")
+        copy_project_file("scripts/example.py")
+        os.chmod(os.path.join(base_dir, 'scripts', 'example.py'), stat.S_IRWXU)
+        copy_project_file("testdata/example-input.txt")
     copy_project_file("static/openapi.yaml")
     copy_project_file("static/redoc-index.html")
     copy_project_file("templates/index.html")
@@ -88,6 +93,10 @@ def start(home):
 @click.option('--workers', '-w', default=None, type=click.INT)
 @click.option('--http-socket', '-s')
 def start_server(server_type, daemon, pid_file, workers, http_socket):
+    if pid_file:
+        warnings.warn("Using --pid-file is not recommended.")
+    if daemon:
+        warnings.warn("Using --daemon is not recommended")
     from slivka.conf import settings
     os.environ.setdefault('SLIVKA_HOME', settings.directory.home)
 
@@ -139,6 +148,10 @@ def start_server(server_type, daemon, pid_file, workers, http_socket):
 @click.option('--pid-file', '-p', default=None,
               type=click.Path(writable=True, resolve_path=True))
 def start_scheduler(daemon, pid_file):
+    if pid_file:
+        warnings.warn("Using --pid-file is not recommended.")
+    if daemon:
+        warnings.warn("Using --daemon is not recommended")
     from slivka.conf import settings
     os.environ.setdefault('SLIVKA_HOME', settings.directory.home)
     sys.path.append(settings.directory.home)
@@ -146,7 +159,9 @@ def start_scheduler(daemon, pid_file):
     import slivka.scheduler
     from slivka.scheduler.factory import runners_from_config
     from slivka.scheduler.service_monitor import ServiceTest, ServiceTestExecutorThread
-    from slivka.db.repositories import ServiceStatusMongoDBRepository
+    from slivka.db.repositories import (
+        ServiceStatusMongoDBRepository, FilesMongoDBRepository
+    )
 
     def terminate_handler(_signum, _stack): scheduler.stop()
     signals = {
@@ -177,8 +192,16 @@ def start_scheduler(daemon, pid_file):
                 ServiceStatusMongoDBRepository(),
                 temp_dir=settings.directory.jobs,
             )
+            files_repository = FilesMongoDBRepository(
+                uploads_path=settings.directory.uploads,
+                jobs_path=settings.directory.jobs,
+                database=slivka.db.database
+            )
             for service_config in settings.services:
-                selector, runners = runners_from_config(service_config)
+                selector, runners = runners_from_config(
+                    service_config,
+                    files_repository
+                )
                 scheduler.add_selector(service_config.id, selector)
                 for runner in runners:
                     scheduler.add_runner(runner)
@@ -205,6 +228,10 @@ def start_scheduler(daemon, pid_file):
 @click.option('--pid-file', '-p', default=None,
               type=click.Path(writable=True, resolve_path=True))
 def start_local_queue(address, workers, daemon, pid_file):
+    if pid_file:
+        warnings.warn("Using --pid-file is not recommended.")
+    if daemon:
+        warnings.warn("Using --daemon is not recommended")
     from slivka.conf import settings
     os.environ.setdefault('SLIVKA_HOME', settings.directory.home)
     sys.path.append(settings.directory.home)
@@ -246,8 +273,9 @@ def start_shell():
 
 
 @main.command('test-services')
+@click.option("--keep-output/--no-keep-output", default=False)
 @click.argument('services', nargs=-1)
-def test_services(services):
+def test_services(services, keep_output):
     home = os.getenv('SLIVKA_HOME', os.getcwd())
     os.environ['SLIVKA_HOME'] = os.path.abspath(home)
     from slivka.conf import settings
@@ -255,7 +283,12 @@ def test_services(services):
     sys.path.append(settings.directory.home)
     from slivka.scheduler.factory import runners_from_config
     from slivka.scheduler.service_monitor import ServiceTest, ServiceTestExecutorThread
-    from slivka.db.repositories import ServiceStatusMongoDBRepository
+    from slivka.db.repositories import ServiceStatusMongoDBRepository, FilesMongoDBRepository
+    files_repository = FilesMongoDBRepository(
+        uploads_path=settings.directory.uploads,
+        jobs_path=settings.directory.jobs,
+        database=slivka.db.database
+    )
     service_monitor = ServiceTestExecutorThread(
         ServiceStatusMongoDBRepository(),
         temp_dir=settings.directory.jobs,
@@ -263,7 +296,7 @@ def test_services(services):
     for service_config in settings.services:
         if services and service_config.id not in services:
             continue
-        selector, runners = runners_from_config(service_config)
+        selector, runners = runners_from_config(service_config, files_repository=files_repository)
         service_monitor.extend_tests(
             ServiceTest(
                 runner=runner,
@@ -274,7 +307,7 @@ def test_services(services):
             for test_conf in service_config.tests
             if runner.name in test_conf.applicable_runners
         )
-    for test, outcome in service_monitor.run_all_tests():
+    for test, outcome in service_monitor.run_all_tests(keep_output=keep_output):
         status_text = (
             click.style("[OK]  ", fg="green")
             if outcome.status == ServiceStatus.OK
@@ -291,4 +324,23 @@ def test_services(services):
             )
 
 
-main.add_command(slivka.migrations.cli.migrate)
+@main.command('validate')
+@click.option('--home', '-h', type=click.Path())
+def validate(home):
+    if home is None:
+        home = os.getenv("SLIVKA_HOME", os.getcwd())
+    os.environ["SLIVKA_HOME"] = os.path.realpath(home)
+    from slivka.conf import settings
+    os.environ.setdefault("SLIVKA_HOME", settings.directory.home)
+    sys.path.append(settings.directory.home)
+    from slivka.db.repositories import FilesMongoDBRepository
+    files_repository = FilesMongoDBRepository(
+        uploads_path=settings.directory.uploads,
+        jobs_path=settings.directory.jobs,
+        database=slivka.db.database
+    )
+    for service in settings.services:
+        runners_from_config(service, files_repository=files_repository)
+
+
+main.add_command(slivka.migrations.cli.migration_cli)

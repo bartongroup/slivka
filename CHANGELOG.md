@@ -1,5 +1,63 @@
 Changelog:
 
+## [0.8.5b9]
+
+- Added: slurm_api_runner for more secure slurm job management
+- Added: tests execution/reports via github actions
+- Fixed: correctly handle parameters taking choice values of 'True' or 'False'
+ 
+## [0.8.5b8]
+
+- Changed: use pyproject.toml instead of setup.py
+- Updated: migration scripts are modular, each module file being a standalone
+  migration cli.
+- Fixed: make invalid file id a validation error
+- Changed: providing additional inputs to the service is now an error.
+- Added: local-queue jobs timeout.
+- Fixed: create intermediate directories if "symlink" parameter requires it.
+- Changed: minimal python version set to 3.10
+- Changed: services directory is scanned recursively searching for service
+  files.
+- Added: services directory can be set using SLIVKA\_DIR\_SERVICES environment
+  variable.
+- Added: allow multiple service directories by separating them with ":"
+  or ";" (system-specific) in the configuration.
+- Added: --example/--no-example option to the init command that control adding
+  example files to the new project.
+- Added: --force option to the init command to overwrite existing project
+  directory.
+- Added: ability to define name aliases for services within configuration
+  files. Services can now be accessed via the web API using the aliases.
+- Fixed: Canonicalize stored paths before computing paths relative to jobs or
+  uploads directory.
+- Deprecated: --daemon and --pid-file command line arguments because they did
+  not work reliably. Using supervisord or systemd is a preferred way of
+  creating and managing daemon processes.
+
+## [0.8.5b7]
+
+- Added: filename can be specified when referring to a file using its id by
+  appending `;filename=<name>` option to the id.
+- Fixed: disallow absolute paths and references to parent directories in
+  uploaded file names.
+- Fixed: make sure input files are staged in the working directory specific to
+  the job.
+
+## [0.8.5b6]
+
+- Added: you can use $(filename), $(filename.stem) and $(filename.ext)
+  placeholders when defining the name for the
+  symlink in the service configuration file. Those are substituted for the
+  names given to the uploaded files using
+  `Content-Disposition` header or an actual filesystem name for job results.
+- Changed: symlink names no longer have indices appended to them for file
+  arrays. You need to specify c-style format
+  placeholder explicitly e.g. %d.
+- Changed: operate on timezone aware date-times. API returns date-times with
+  timezones.
+- Changed: store and retrieve date-times in UTC format in the database
+- Added: database migration script converting date-times to correct UTC dates.
+
 ## [0.8.5] - (upcoming)
 
 - Added: support for Python 3.11, 3.12 and 3.13
@@ -20,6 +78,24 @@ Changelog:
 - Changed: bumped the version of werkzeug library used
 - Fixed: explicitly defined pytest.marks used in tests internally
 - Added: migration tool converting old project structure to the new one
+- Changed: ShellRunner spawns a subprocess instead of running the command in a
+  default shell which caused issues with some command line tools.
+- Added: 60-seconds timeout to job-status-checking command, to prevent the
+  scheduler from hanging indefinitely on execution system failure.
+- Changed: extend settings file validation to allow beta pre-releases in slivka
+  version field.
+- Added: jobs dasboard API where existing jobs can be retrieved.
+- Added: defining and editing titles and media-types of uploaded files.
+- Added: `slivka validate` command for checking the settings files.
+- Added: settings can be loaded from environment variables
+- Added: command line option to keep test output files
+- Fixed: slurm status checking function not showing jobs from all partitions
+- Added: logging commands run to `.command` file in the job's work directory
+- Changed: `mongodb.database` parameter is no longer used as the default
+  authentication database. Specify the authentication database using uri path.
+- Added: additional mongodb options can be set using `mongodb.query` or
+  `mongodb.options` properties.
+- Deprecated: settings query parameters in the `mongodb.host` uri
 
 ## [0.8.4] - 2024-02-05
 

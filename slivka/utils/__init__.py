@@ -214,13 +214,13 @@ ConfigYamlLoader.add_constructor(
 
 def flatten_mapping(mapping):
     result = {
-        k.lower() + '.' + kn: vn
+        k + '.' + kn: vn
         for k, v in mapping.items()
         if isinstance(v, dict)
         for kn, vn in flatten_mapping(v).items()
     }
     result.update(
-        (k.lower(), v) for (k, v) in mapping.items()
+        (k, v) for (k, v) in mapping.items()
         if not isinstance(v, dict)
     )
     return result
@@ -240,6 +240,14 @@ def unflatten_mapping(mapping):
 
 def get_classpath(cls):
     return cls.__module__ + '.' + cls.__name__
+
+
+def safe_format(template_string, *values):
+    num_unescaped = template_string.count("%") - 2 * template_string.count("%%")
+    if num_unescaped > 0:
+        return template_string % values
+    else:
+        return template_string
 
 
 class JobStatus(enum.IntEnum):

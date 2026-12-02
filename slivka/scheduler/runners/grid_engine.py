@@ -53,7 +53,7 @@ atexit.register(_executor.shutdown)
 
 @cached(TTLCache(maxsize=1, ttl=5))
 def _job_stat():
-    stdout = subprocess.check_output('qstat')
+    stdout = subprocess.check_output('qstat', timeout=60)
     return {
         jid: _status_letters[letter]
         for jid, letter in _job_status_regex.findall(stdout)
@@ -87,7 +87,7 @@ class GridEngineRunner(Runner):
         are written to the stdout and stderr files in the job working
         directory.
         """
-        fd, path = tempfile.mkstemp(prefix='run', suffix='.sh', dir=command.cwd)
+        fd, path = tempfile.mkstemp(prefix='.', suffix='.sge.command', dir=command.cwd)
         cmd = str.join(' ', map(shlex.quote, command.args))
         with open(fd, 'w') as f:
             f.write(_runner_sh_tpl.format(cmd=cmd))
@@ -101,6 +101,10 @@ class GridEngineRunner(Runner):
             cwd=command.cwd,
             env=self.env,
             universal_newlines=False
+        )
+        log.debug(
+            "Command: \"%s\" exited with %s.\nCommand stderr:\n%s",
+            shlex.join(proc.args), proc.returncode, proc.stderr
         )
         proc.check_returncode()
         _job_stat.cache_clear()

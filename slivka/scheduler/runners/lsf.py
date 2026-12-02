@@ -39,7 +39,8 @@ _status_letters = _StatusLetterDict({
 def _job_stat():
     stdout = subprocess.check_output(
         ['bjobs', '-noheader', '-w'],
-        encoding='ascii'
+        encoding='ascii',
+        timeout=60  # if it doesn't return for 1 min, something is broken
     )
     return {
         jid: _status_letters[letter]
@@ -63,6 +64,8 @@ class LSFRunner(Runner):
     def submit(self, command: Command) -> Job:
         cmd = str.join(' ', map(bash_quote, command.args))
         input_script = _runner_bash_tpl.format(cmd=cmd)
+        with open(os.path.join(command.cwd, '.lsf.command'), 'w') as f:
+            f.write(input_script)
         proc = subprocess.run(
             # NB unlike other runners, the "stdout" file gets redirected by the job
             # script because LSF normally writes a "job report" to stdout, and there
@@ -79,6 +82,10 @@ class LSFRunner(Runner):
             cwd=command.cwd,
             env=self.env,
             encoding='ascii'
+        )
+        log.debug(
+            "Command: \"%s\" exited with %s.\nCommand stderr:\n%s",
+            shlex.join(proc.args), proc.returncode, proc.stderr
         )
         proc.check_returncode()
         _job_stat.cache_clear()

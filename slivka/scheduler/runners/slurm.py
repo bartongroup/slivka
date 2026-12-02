@@ -53,9 +53,17 @@ username = pwd.getpwuid(os.getuid()).pw_name
 @cached(TTLCache(maxsize=1, ttl=5))
 def _job_stat():
     stdout = subprocess.check_output(
-        ['squeue', '--array', '--format=%i %t', '--noheader', '--states=all',
-         '--user=%s' % username],
-        encoding='ascii'
+        [
+            'squeue',
+            '--array',
+            '--all',
+            '--format=%i %t',
+            '--noheader',
+            '--states=all',
+            '--user=%s' % username
+        ],
+        encoding='ascii',
+        timeout=60  # if it doesn't return for 1 min, something is broken
     )
     return {
         jid: _status_letters[letter]
@@ -79,6 +87,8 @@ class SlurmRunner(Runner):
     def submit(self, command: Command) -> Job:
         cmd = str.join(' ', map(bash_quote, command.args))
         input_script = _runner_bash_tpl.format(cmd=cmd)
+        with open(os.path.join(command.cwd, '.slurm.command'), 'w') as f:
+            f.write(input_script)
         proc = subprocess.run(
             ['sbatch', '--output=stdout', '--error=stderr', '--parsable',
              *self.sbatch_args],
@@ -88,6 +98,10 @@ class SlurmRunner(Runner):
             cwd=command.cwd,
             env=self.env,
             encoding='ascii'
+        )
+        log.debug(
+            "Command: \"%s\" exited with %s.\nCommand stderr:\n%s",
+            shlex.join(proc.args), proc.returncode, proc.stderr
         )
         proc.check_returncode()
         _job_stat.cache_clear()

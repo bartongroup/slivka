@@ -7,23 +7,25 @@ from operator import attrgetter
 from typing import Type
 
 import flask
+import pymongo.database
 from bson import ObjectId
 from flask import request, url_for, jsonify, current_app
-from werkzeug.datastructures import FileStorage
+from werkzeug.datastructures import FileStorage, MultiDict
 
 import slivka.conf
+from slivka import JobStatus
 from slivka.compat import resources
 from slivka.conf import ServiceConfig
 from slivka.db.documents import JobRequest, CancelRequest, UploadedFile
-from slivka.db.helpers import insert_one
-from slivka.db.repositories import ServiceStatusRepository, UsageStatsRepository
+from slivka.db.helpers import insert_one, push_one
+from slivka.db.repositories import ServiceStatusRepository, UsageStatsRepository, RequestsRepository
 from slivka.utils.path import *
 from .forms.fields import FileField, ChoiceField
+from .forms.file_proxy import FileProxy
 from .forms.form import BaseForm
+from ..utils.exceptions import IllegalFileNameError
 
 bp = flask.Blueprint('api-v1_1', __name__, url_prefix='/api/v1.1')
-
-_DATETIME_STRF = "%Y-%m-%dT%H:%M:%S"
 
 
 @bp.route('/version', endpoint='version', methods=['GET'])
@@ -72,13 +74,13 @@ def _service_resource(service: ServiceConfig):
         status = {
             'status': status.status.name,
             'errorMessage': status.message,
-            'timestamp': status.timestamp.strftime(_DATETIME_STRF)
+            'timestamp': status.timestamp.astimezone().isoformat()
         }
     else:
         status = {
             'status': 'UNKNOWN',
             'errorMessage': "",
-            'timestamp': datetime.fromtimestamp(0).strftime(_DATETIME_STRF)
+            'timestamp': datetime.fromtimestamp(0).isoformat()
         }
     form: Type[BaseForm] = flask.current_app.config['forms'][service.id]
     return {
@@ -102,9 +104,49 @@ def service_jobs_view(service_id):
     service = flask.current_app.config['services'].get(service_id)
     if service is None:
         flask.abort(404)
-    form_cls: Type[BaseForm] = flask.current_app.config['forms'][service_id]
-    form = form_cls(flask.request.form, flask.request.files)
+    form_cls: Type[BaseForm] = flask.current_app.config['forms'][service.id]
+
+    form_data = MultiDict()
+    files = MultiDict()
+    file_proxy_to_file_storage = []
+    for key, file_storage in flask.request.files.items(multi=True):
+        file_proxy = FileProxy(file=file_storage)
+        files.add(key, file_proxy)
+        file_proxy_to_file_storage.append((file_proxy, file_storage))
+    file_proxy_to_file_name = []
+    for name, value in flask.request.form.items(multi=True):
+        if not isinstance(form_cls.get(name), FileField):
+            form_data.add(name, value)
+            continue
+        file_id, *options = value.split(';')
+        if not options:
+            form_data.add(name, value)
+            continue
+        # for now, only the filename option exists
+        if not options[0].startswith("filename="):
+            flask.abort(400, f"Illegal value for parameter {name}: '{value}'")
+        file_name = options[0][len("filename="):]
+        file_proxy = FileProxy.from_id(file_id, slivka.db.database)
+        files.add(name, file_proxy)
+        file_proxy_to_file_name.append((file_proxy, file_name))
+
+    form = form_cls(form_data, files)
     if form.is_valid():
+        for file_proxy, file_storage in file_proxy_to_file_storage:
+            uploaded_file = save_uploaded_file(
+                file_storage, current_app.config['uploads_dir'], slivka.db.database)
+            # set file_proxy.path so that the following form.save can write
+            # the request parameters to the database. FileField.to_arg()
+            # requires `path` to be set.
+            file_proxy.path = uploaded_file.path
+        for file_proxy, file_name in file_proxy_to_file_name:
+            uploaded_file = remake_uploaded_file(
+                file_proxy,
+                file_name,
+                current_app.config['uploads_dir'],
+                slivka.db.database
+            )
+            file_proxy.path = uploaded_file.path
         job_request = form.save(
             slivka.db.database, current_app.config['uploads_dir'])
         content = _job_resource(job_request)
@@ -124,13 +166,49 @@ def service_jobs_view(service_id):
     return response
 
 
+@bp.route('/services/<service_id>/jobs',
+          endpoint='service_jobs_list', methods=['GET'])
+@bp.route('/jobs/', endpoint="jobs_list", methods=['GET'])
+def jobs_list_view(service_id=None):
+    repo = RequestsRepository(slivka.db.database)
+    filters = []
+    if service_id:
+        service = flask.current_app.config['services'].get(service_id)
+        filters.append(('service', service.id))
+    limit = None
+    skip = 0
+    try:
+        for key, val in request.args.items(multi=True):
+            if key == "limit":
+                limit = int(val)
+            elif key == "skip":
+                skip = int(val)
+            elif key == "status":
+                try:
+                    filters.append(("status", JobStatus[val.upper()]))
+                except KeyError:
+                    raise ValueError(f"invalid value: {val}")
+            elif key in ("id", "service", "submissionTime", "status"):
+                filters.append((key, val))
+            else:
+                raise ValueError(f"illegal argument: {key}")
+        job_requests = repo.list(filters=filters, limit=limit, skip=skip)
+        return jsonify({
+            "totalCount": repo.count(filters),
+            "jobs": [_job_resource(req) for req in job_requests]
+        })
+    except ValueError as e:
+        flask.abort(400, str(e))
+
+
 @bp.route('/services/<service_id>/jobs/<job_id>',
           endpoint="service_job", methods=['GET', 'DELETE'])
 @bp.route('/jobs/<job_id>', endpoint="job", methods=['GET', 'DELETE'])
 def job_view(job_id, service_id=None):
     query = {'id': job_id}
     if service_id is not None:
-        query['service'] = service_id
+        service = flask.current_app.config['services'].get(service_id)
+        query['service'] = service.id
     job_request = JobRequest.find_one(slivka.db.database, **query)
     if job_request is None:
         flask.abort(404)
@@ -148,7 +226,7 @@ def job_view(job_id, service_id=None):
 def _job_resource(job_request: JobRequest):
     def convert_path(value):
         if os.path.isabs(value):
-            path = pathlib.Path(value)
+            path = pathlib.Path(value).resolve()
             base_path = flask.current_app.config['uploads_dir']
             try:
                 return path.relative_to(base_path).as_posix()
@@ -192,11 +270,11 @@ def _job_resource(job_request: JobRequest):
         'id': job_request.b64id,
         'service': job_request.service,
         'parameters': parameters,
-        'submissionTime': job_request.submission_time.strftime(_DATETIME_STRF),
+        'submissionTime': job_request.submission_time.astimezone().isoformat(),
         'completionTime': (
                 job_request.status.is_finished() and
                 job_request.completion_time and
-                job_request.completion_time.strftime(_DATETIME_STRF) or None
+                job_request.completion_time.astimezone().isoformat() or None
         ),
         'finished': job_request.status.is_finished(),
         'status': job_request.status.name
@@ -258,7 +336,10 @@ def _job_file_resource(job_request: JobRequest,
     job_id = job_request.b64id
     resource_location = url_for(".job_file", job_id=job_id, file_path=rel_path)
     jobs_dir = flask.current_app.config["jobs_dir"]
-    full_path = os.path.relpath(os.path.join(job_request.job.cwd, rel_path), jobs_dir)
+    # make job_cwd canonical for consistency with "jobs_dir" config
+    job_cwd: str = os.path.realpath(job_request.job.cwd)
+    base_path = os.path.relpath(job_cwd, jobs_dir)
+    full_path = os.path.join(base_path, rel_path)
     if os.path.sep == "\\":
         rel_path = rel_path.replace("\\", "/")
         full_path = full_path.replace("\\", "/")
@@ -281,42 +362,84 @@ def files_view():
         err_msg = ("Multipart form 'file' parameter not provided "
                    "or does not contain a file.")
         flask.abort(400, err_msg)
-    oid = ObjectId()
-    filename = base64.urlsafe_b64encode(oid.binary).decode()
-    path = os.path.join(
-        flask.current_app.config['uploads_dir'], filename
+    uploaded_file = save_uploaded_file(
+        file,
+        flask.current_app.config['uploads_dir'],
+        slivka.db.database
     )
-    file.seek(0)
-    file.save(path)
-    insert_one(slivka.db.database, UploadedFile(_id=oid, path=path))
-
-    body = _uploaded_file_resource(filename)
+    body = _uploaded_file_resource(uploaded_file)
     response = jsonify(body)
     response.status_code = 201
     response.headers['Location'] = body["@url"]
     return response
 
 
-@bp.route('/files/<file_id>', endpoint='file', methods=['GET'])
+def save_uploaded_file(file: FileStorage, directory, database):
+    oid = ObjectId()
+    filename = base64.urlsafe_b64encode(oid.binary).decode()
+    save_path = os.path.join(directory, filename)
+    file.seek(0)
+    file.save(save_path)
+    try:
+        uploaded_file = UploadedFile(_id=oid, title=file.filename, media_type=file.mimetype, path=save_path)
+    except IllegalFileNameError as e:
+        flask.abort(400, f"Illegal filename: {e.filename}")
+    insert_one(database, uploaded_file)
+    return uploaded_file
+
+
+def remake_uploaded_file(
+        file: FileProxy,
+        title: str,
+        directory: os.PathLike,
+        database: pymongo.database.Database
+):
+    oid = ObjectId()
+    filename = base64.urlsafe_b64encode(oid.binary).decode()
+    new_path = os.path.join(directory, filename)
+    os.symlink(file.path, new_path)
+    try:
+        uploaded_file = UploadedFile(_id=oid, title=title, path=new_path)
+    except IllegalFileNameError as e:
+        flask.abort(400, f"Illegal filename: {e.filename}")
+    insert_one(database, uploaded_file)
+    return uploaded_file
+
+
+@bp.route('/files/<file_id>', endpoint='file', methods=['GET', 'PUT'])
 def file_view(file_id):
-    path = os.path.join(flask.current_app.config['uploads_dir'], file_id)
-    if not os.path.isfile(path):
+    uploaded_file = UploadedFile.find_one(slivka.db.database, id=file_id)
+    if not uploaded_file:
         flask.abort(404)
-    body = _uploaded_file_resource(file_id)
+    if request.method == "PUT":
+        if "label" in request.form:
+            try:
+                uploaded_file.title = request.form["label"]
+            except IllegalFileNameError as e:
+                flask.abort(400, f"Illegal filename: {e.filename}")
+        if "mediaType" in request.form:
+            uploaded_file.media_type = request.form["mediaType"]
+        push_one(slivka.db.database, uploaded_file)
+    body = _uploaded_file_resource(uploaded_file)
     response = jsonify(body)
     response.headers['Location'] = body["@url"]
     return response
 
 
-def _uploaded_file_resource(file_id):
+def _uploaded_file_resource(uploaded_file: UploadedFile):
+    file_id = uploaded_file.b64id
+    uploads_dir = flask.current_app.config["uploads_dir"]
+    path = os.path.relpath(uploaded_file.path, uploads_dir)
+    if os.path.sep == "\\":
+        path = path.replace("\\", "/")
     return {
         "@url": url_for(".file", file_id=file_id),
-        "@content": url_for("media.uploads", file_path=file_id),
+        "@content": url_for("media.uploads", file_path=path),
         "id": file_id,
         "jobId": None,
-        "path": file_id,
-        "label": "uploaded",
-        "mediaType": "",
+        "path": path,
+        "label": uploaded_file.title,
+        "mediaType": uploaded_file.media_type,
     }
 
 

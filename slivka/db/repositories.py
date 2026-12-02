@@ -1,17 +1,23 @@
 import datetime
 import operator
+import os
+import pathlib
 import re
+from base64 import urlsafe_b64decode
 from datetime import datetime, date
+
 from dateutil.relativedelta import relativedelta
 from typing import List
 
 import attr
 import attrs
-import pymongo
+import pymongo.database
 
 import slivka.db
 from slivka import JobStatus
 from slivka.consts import ServiceStatus as Status
+from slivka.db.documents import JobRequest, UploadedFile
+from slivka.db.mongo_utils import date_comparison_query
 
 
 @attr.s()
@@ -197,3 +203,124 @@ class UsageStatsMongoDBRepository:
 
 
 UsageStatsRepository = UsageStatsMongoDBRepository
+
+
+class RequestsMongoDBRepository:
+    __requests_collection = "requests"
+
+    def __init__(self, database=None):
+        if database is None:
+            database = slivka.db.database
+        self._database = database
+
+    def list(self, filters=(), limit=None, skip=0):
+        """
+        Fetch a list of :py:class:`JobRequest`s that satisfy ``filters``
+        criteria. The returned elements are sorted by the request creation
+        date, newest first.
+
+        The filters should be provided as a list of  ``(name, value)`` tuples.
+        Multiple filters are combined with an *and* operator. The available
+        filters are *id*, *service*, *submissionTime* and *status*.
+
+        The **submissionTime** filter consist of date and time in the ISO 8601
+        format optionally preceded by a comparison operator e.g. ``>2024-03``
+        or ``<=2022-05-12T12:00``. No operator is equivalent to an equality
+        operator.
+
+        :param filters: the list of filter rules
+        :type filters: list[tuple[str, Any]]
+        :param limit: limit the number of results, None for no limit
+        :param skip: number of results to skip from the beginning
+        :return: list of requests meeting the criteria
+        """
+        if limit == 0:
+            return []
+        collection = self._database[self.__requests_collection]
+        query = self._query_from_filters(filters)
+        cursor = collection.find(
+            query, sort={"timestamp": -1},
+            limit=limit if limit is not None else 0,  # 0 limit means no limit
+            skip=skip
+        )
+        return [JobRequest(**kw) for kw in cursor]
+
+    def count(self, filters=()):
+        """
+        Count the total number of jobs meeting the given filters.
+        The meaning of *filters* is the same as for the :py:meth:`list` method.
+
+        :param filters: the list of filter rules
+        :return: number of requests meeting the criteria
+        """
+        collection = self._database[self.__requests_collection]
+        query = self._query_from_filters(filters)
+        return collection.count_documents(query)
+
+    @staticmethod
+    def _query_from_filters(filters):
+        matchers = []
+        for name, value in filters:
+            if name == "id":
+                matchers.append({"_id": urlsafe_b64decode(value)})
+            elif name == "service":
+                matchers.append({"service": value})
+            elif name == "submissionTime":
+                matchers.append({"timestamp": date_comparison_query(value)})
+            elif name == "status":
+                matchers.append({"status": value})
+            else:
+                raise ValueError(f"invalid filter key: {name}")
+        return {"$and": matchers} if matchers else {}
+
+
+RequestsRepository = RequestsMongoDBRepository
+
+
+@attrs.define
+class File:
+    path: os.PathLike
+    title: str
+    media_type: str
+
+
+class FilesMongoDBRepository:
+    __uploaded_files_collection = "files"
+
+    File = File
+
+    def __init__(
+            self,
+            uploads_path: os.PathLike,
+            jobs_path: os.PathLike,
+            database: pymongo.database.Database
+    ):
+        self._uploads_path = pathlib.Path(uploads_path)
+        self._jobs_path = pathlib.Path(jobs_path)
+        self._database = database
+
+    def from_path(self, path: str) -> File:
+        path = pathlib.Path(path)
+        if path.is_relative_to(self._uploads_path):
+            uploaded_file = UploadedFile.find_one(
+                self._database,
+                path=str(path)
+            )
+            if uploaded_file is None:
+                raise Exception(f"Path '{path}' not found in the database.")
+            return uploaded_file
+        elif path.is_relative_to(self._jobs_path):
+            return File(
+                path=path,
+                title=path.name,
+                media_type=""  # TODO: how to get media type?
+            )
+        # fallback for when the file was moved from jobs or uploads dir
+        return File(
+            path=path,
+            title=path.name,
+            media_type=""
+        )
+
+
+FilesRepository = FilesMongoDBRepository

@@ -1,11 +1,15 @@
+import binascii
 import itertools
 import os
 import typing
 from abc import ABC
 from base64 import urlsafe_b64encode
 from collections import OrderedDict
+from frozendict import frozendict
 from functools import partial
 from typing import Union, List
+
+from types import MappingProxyType
 
 import pymongo.database
 from bson import ObjectId
@@ -16,7 +20,7 @@ import slivka.db
 from slivka.db.documents import UploadedFile
 from slivka.db.helpers import insert_one
 from slivka.utils import expression_parser, media_types
-from .file_proxy import FileProxy
+from .file_proxy import FileProxy, InvalidFileId
 from .widgets import *
 
 __all__ = [
@@ -488,10 +492,10 @@ class ChoiceField(BaseField):
                  **kwargs):
         super().__init__(id, **kwargs)
         self.__validators = []
-        self.choices = OrderedDict(choices)
+        self.choices = frozendict(OrderedDict(choices))
         self.__validators.append(partial(
             _choice_validator,
-            self.choices.keys()
+            tuple(map(str,self.choices.keys()))
         ))
         self._check_default()
 
@@ -596,7 +600,10 @@ class FileField(BaseField):
         elif isinstance(value, FileStorage):
             file = FileProxy(file=value)
         elif isinstance(value, str):
-            file = FileProxy.from_id(value, slivka.db.database)
+            try:
+                file = FileProxy.from_id(value, slivka.db.database)
+            except InvalidFileId:
+                raise ValidationError("Invalid file id: '%s'" % value, "file_id")
             if file is None:
                 raise ValidationError("File not found.", 'not_found')
         elif isinstance(value, FileProxy):
@@ -617,19 +624,6 @@ class FileField(BaseField):
         if self.extensions: j['extensions'] = self.extensions
         return j
 
-    def save_file(self, file: FileProxy,
-                  database: pymongo.database.Database,
-                  directory: str):
-        if file is None or file.path is not None:
-            return
-        oid = ObjectId()
-        path = os.path.join(directory, urlsafe_b64encode(oid.binary).decode())
-        file.save_as(path)
-        doc = UploadedFile(
-            _id=oid, title=self.id, media_type=self.media_type, path=path
-        )
-        insert_one(database, doc)
-
     def to_arg(self, value: 'FileProxy'):
         """ Converts FileProxy to cmd argument.
 
@@ -646,13 +640,6 @@ class FileField(BaseField):
 class FileArrayField(ArrayFieldMixin, FileField):
     def fetch_value(self, data: MultiDict, files: MultiDict):
         return (files.getlist(self.id) + data.getlist(self.id)) or None
-
-    def save_file(self, files: List[FileProxy],
-                  database: pymongo.database.Database,
-                  directory: str):
-        if files is not None:
-            for file in files:
-                super().save_file(file, database, directory)
 
 
 # Helper methods that are used for value validation.
@@ -700,7 +687,7 @@ def _max_length_validator(limit, value):
 
 
 def _choice_validator(choices, value):
-    if value not in choices:
+    if str(value) not in choices:
         raise ValidationError(
             "Value \"%s\" is not one of the available choices." % value,
             'invalid'

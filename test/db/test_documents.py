@@ -51,7 +51,7 @@ def test_job_request_to_dict():
     assert dict(job) == {
         "service": "example",
         "inputs": {},
-        "timestamp": datetime.datetime(2024, 4, 12),
+        "timestamp": datetime.datetime(2024, 4, 12, tzinfo=datetime.timezone.utc),
         "runner": "default",
         "status": 1,
         "completion_time": None,
@@ -138,7 +138,7 @@ def test_job_request_insert_id_not_present(database):
     job = JobRequest(service="example", inputs={})
     collection = database["job-request"]
     collection.insert_one(job)
-    assert isinstance(job._id, ObjectId)
+    assert isinstance(job.id, ObjectId)
 
 
 def test_job_request_insert_id_present(database):
@@ -146,4 +146,4 @@ def test_job_request_insert_id_present(database):
     job = JobRequest(_id=object_id, service="example", inputs={})
     collection = database["job-request"]
     collection.insert_one(job)
-    assert job._id == object_id
+    assert job.id == object_id
